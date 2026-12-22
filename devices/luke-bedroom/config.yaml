@@ -1,0 +1,202 @@
+# Device: Luke's Room (ikea-sensor-lukes-room)
+esphome:
+  name: ikea-sensor-lukes-room
+  friendly_name: Ikea Sensor Luke's Room
+
+esp8266:
+  board: esp01_1m
+
+logger:
+  # Only warnings and errors; set to DEBUG or INFO for troubleshooting.
+  level: WARN
+
+api:
+  encryption:
+    key: !secret ikea_sensor_lukes_room__encryption_key
+
+ota:
+  platform: esphome
+  password: !secret ikea_sensor_lukes_room__ota_password
+
+web_server:
+  port: 80
+  # Optional: protect the WebUI with a login (add these to secrets.yaml):
+  # username: !secret web_username
+  # password: !secret web_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: Ikea-Sensor-Lukes-Room
+    password: !secret ikea_sensor_lukes_room__ap_password
+captive_portal:
+
+uart:
+  - id: u1
+    rx_pin: GPIO5
+    tx_pin: GPIO4
+    baud_rate: 9600
+  - id: u2
+    rx_pin: GPIO2
+    baud_rate: 9600
+
+sensor:
+  - platform: mhz19
+    id: my_mhz19_id
+    uart_id: u1
+    update_interval: 30s
+    # ABC stays off at boot: this room is occupied, so automatic baseline
+    # calibration would drift. Use the calibration button or ABC switch instead.
+    automatic_baseline_calibration: false
+    co2:
+      id: co2_sensor
+      name: "Luke CO2 Value"
+      filters:
+        # Drop impossible readings (sensor errors return 0 or over-range values)
+        - lambda: |
+            if (isnan(x) || x < 400 || x > 2000) { return {}; }
+            return x;
+        - median:
+            window_size: 5
+            send_every: 1
+        - sliding_window_moving_average:
+            window_size: 5
+            send_every: 1
+    temperature:
+      name: "MHZ19 Temperature"
+  - platform: pm1006
+    uart_id: u2
+    pm_2_5:
+      id: pm25_sensor
+      name: "Luke PM25"
+      filters:
+        - median:
+            window_size: 5
+            send_every: 1
+        - sliding_window_moving_average:
+            window_size: 10
+            send_every: 5
+  - platform: wifi_signal
+    name: "Luke WiFi Signal"
+    update_interval: 60s
+
+switch:
+  - platform: template
+    name: "Luke MH-Z19 ABC"
+    id: abc_switch
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - mhz19.abc_enable: my_mhz19_id
+    on_turn_off:
+      - mhz19.abc_disable: my_mhz19_id
+
+button:
+  - platform: template
+    name: "Luke MH-Z19 Zero Point Calibration"
+    on_press:
+      - mhz19.calibrate_zero: my_mhz19_id
+  - platform: restart
+    name: "Luke Sensor Restart"
+
+light:
+  - platform: neopixelbus
+    type: GRB
+    id: pixel
+    variant: WS2811
+    pin: 0
+    num_leds: 1
+    name: "Luke Sensor Light"
+    # Only the effects used by the automatic status light below.
+    effects:
+      - strobe:
+          name: "Red Strobe"
+          colors:
+            - state: True
+              brightness: 50%
+              red: 100%
+              green: 0%
+              blue: 0%
+              duration: 200ms
+            - state: false
+              duration: 400ms
+      - strobe:
+          name: "Magenta Strobe"
+          colors:
+            - state: True
+              brightness: 50%
+              red: 100%
+              green: 0%
+              blue: 100%
+              duration: 200ms
+            - state: false
+              duration: 400ms
+      - pulse:
+          name: "Fast Pulse"
+          transition_length: 0.5s
+          update_interval: 0.5s
+      - pulse:
+          name: "Slow Pulse"
+          update_interval: 2s
+
+# Automatic status light: combines CO2 and PM2.5 into one dynamic pattern.
+# Fully automatic - the pixel is controlled only by this logic. The lambda
+# updates the light only when the mode changes (plus a periodic re-assert so
+# manual changes via WebUI/HA don't stick); pulses and strobes are animated
+# by the built-in light effects, so there is no per-frame logging.
+interval:
+  - interval: 1s
+    then:
+      - lambda: |
+          float co2 = id(co2_sensor).state;
+          float pm = id(pm25_sensor).state;
+
+          // mode: 0 warmup, 1 green, 2 yellow pulse, 3 orange pulse,
+          //       4 red strobe, 5 blue, 6 magenta strobe
+          int mode;
+          float r = 1.0, g = 1.0, b = 1.0, brightness = 0.15;
+          const char *effect = nullptr;
+
+          if (isnan(co2) || isnan(pm)) {
+            mode = 0;  // white, warming up / no data
+          } else if (co2 > 1200) {
+            mode = 4; r = 1.0; g = 0.0; b = 0.0; brightness = 0.5;
+            effect = "Red Strobe";
+          } else if (pm > 35.0) {
+            mode = 6; r = 1.0; g = 0.0; b = 1.0; brightness = 0.5;
+            effect = "Magenta Strobe";
+          } else if (co2 > 1000) {
+            mode = 3; r = 1.0; g = 0.35; b = 0.0; brightness = 0.5;
+            effect = "Fast Pulse";
+          } else if (pm > 12.0) {
+            mode = 5; r = 0.0; g = 0.25; b = 1.0; brightness = 0.4;
+          } else if (co2 > 800) {
+            mode = 2; r = 1.0; g = 0.6; b = 0.0; brightness = 0.5;
+            effect = "Slow Pulse";
+          } else {
+            mode = 1; r = 0.0; g = 1.0; b = 0.0; brightness = 0.35;
+          }
+
+          static int last_mode = -1;
+          static uint8_t since_update = 0;
+          bool reassert = (++since_update >= 60);  // re-assert automatic control ~1/min
+          if (mode == last_mode && !reassert) return;
+
+          since_update = 0;
+          last_mode = mode;
+
+          auto call = id(pixel).make_call();
+          call.set_state(true);
+          call.set_red(r);
+          call.set_green(g);
+          call.set_blue(b);
+          call.set_brightness(brightness);
+          if (effect == nullptr) {
+            call.set_effect((uint32_t) 0);  // effect 0 = solid color, no animation
+          } else {
+            call.set_effect(effect);
+          }
+          call.perform();

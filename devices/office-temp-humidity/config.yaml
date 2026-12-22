@@ -1,0 +1,334 @@
+# Device: Office Temp Humidity (office-temp-humidity)
+esphome:
+  name: office-temp-humidity
+  friendly_name: Office Temp Humidity
+
+esp8266:
+  board: esp01_1m
+
+logger:
+  # Warnings/errors only; set to DEBUG for troubleshooting.
+  level: WARN
+
+api:
+  # Optional: enable API encryption (add the key to secrets.yaml):
+  # encryption:
+  #   key: !secret office_temp_humidity__encryption_key
+
+ota:
+  platform: esphome
+  password: !secret office_temp_humidity__ota_password
+
+# WebUI: fallback management interface (values, OTA, restart).
+web_server:
+  port: 80
+  # Optional: protect the WebUI with a login (add these to secrets.yaml):
+  # username: !secret web_username
+  # password: !secret web_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Reboot if WiFi stays down too long for faster recovery.
+  reboot_timeout: 2min
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: Office-Temp-Humidity
+    password: !secret office_temp_humidity__ap_password
+captive_portal:
+
+i2c:
+  sda: GPIO4
+  scl: GPIO5
+  scan: true
+
+# Last-published timestamps, used to detect stale sensor data.
+globals:
+  - id: ccs811_last_ms
+    type: uint32_t
+  - id: dht_last_ms
+    type: uint32_t
+  # Calibration tracking: last verified baseline, fresh-air streak start,
+  # and whether a calibration reminder is active.
+  - id: calibration_last_ms
+    type: uint32_t
+  - id: fresh_air_ms
+    type: uint32_t
+  - id: calibration_due_flag
+    type: bool
+
+sensor:
+  - platform: dht
+    pin: 2
+    update_interval: 60s
+    temperature:
+      id: temp
+      name: "Office Temperature"
+      on_value:
+        - lambda: id(dht_last_ms) = millis();
+      filters:
+        # Room plausibility: reject impossible values
+        - lambda: |
+            if (isnan(x) || x < 0 || x > 60) { return {}; }
+            return x;
+        # Reject sudden jumps that are not physical indoors
+        - delta: 5
+        - median:
+            window_size: 3
+            send_every: 1
+        - sliding_window_moving_average:
+            window_size: 3
+            send_every: 1
+    humidity:
+      id: hum
+      name: "Office Humidity"
+      filters:
+        - lambda: |
+            if (isnan(x) || x < 0 || x > 100) { return {}; }
+            return x;
+        - delta: 20
+        - median:
+            window_size: 3
+            send_every: 1
+        - sliding_window_moving_average:
+            window_size: 3
+            send_every: 1
+  - platform: ccs811
+    address: 0x5A
+    update_interval: 15s
+    baseline: 0xFCBA
+    # baseline: 0x4DB6
+    temperature: temp
+    humidity: hum
+    eco2:
+      id: eco2_sensor
+      name: "Office eCO2 Value"
+      on_value:
+        - lambda: id(ccs811_last_ms) = millis();
+      filters:
+        # eCO2 below the outdoor baseline (~400 ppm) or far above any real
+        # indoor level is invalid
+        - lambda: |
+            if (isnan(x) || x < 400 || x > 10000) { return {}; }
+            return x;
+        # eCO2 moves slowly: reject jumps > 300 ppm between readings
+        - delta: 300
+        - median:
+            window_size: 5
+            send_every: 1
+        - sliding_window_moving_average:
+            window_size: 5
+            send_every: 1
+    tvoc:
+      id: tvoc_sensor
+      name: "Office TVOC"
+      filters:
+        - lambda: |
+            if (isnan(x) || x < 0 || x > 5000) { return {}; }
+            return x;
+        # TVOC moves slowly: reject jumps > 100 ppb between readings
+        - delta: 100
+        - median:
+            window_size: 5
+            send_every: 1
+        - sliding_window_moving_average:
+            window_size: 5
+            send_every: 1
+  - platform: wifi_signal
+    name: "Office WiFi Signal"
+    update_interval: 60s
+  # Composite air quality index 0-500, published by the interval lambda.
+  # NaN (unknown in HA) while any input is invalid or stale.
+  - platform: template
+    id: aqi_sensor
+    name: "Office AQI"
+    # HA device class + state class so AQI is handled correctly and
+    # long-term statistics work. NaN while inputs are invalid/stale.
+    device_class: aqi
+    state_class: measurement
+    accuracy_decimals: 0
+
+binary_sensor:
+  # On when a CCS811 baseline verification/calibration is due.
+  # Use in a Home Assistant automation for notifications.
+  - platform: template
+    name: "Calibration Due"
+    id: calib_due
+
+button:
+  - platform: restart
+    name: "Office Sensor Restart"
+  # Manually confirm a calibration (e.g. after checking the baseline in
+  # fresh air or against a reference meter). Resets the 30-day reminder.
+  - platform: template
+    name: "Calibration Done"
+    on_press:
+      - lambda: |
+          id(calibration_last_ms) = millis();
+          id(fresh_air_ms) = 0;
+          id(calibration_due_flag) = false;
+          id(calib_due).publish_state(false);
+
+light:
+  - platform: neopixelbus
+    type: GRB
+    id: pixel
+    variant: WS2811
+    pin: GPIO12
+    num_leds: 4
+    name: "NeoPixel Light"
+    # Only the effects used by the automatic AQI light below.
+    effects:
+      - strobe:
+          name: "Red Strobe"
+          colors:
+            - state: True
+              brightness: 100%
+              red: 100%
+              green: 0%
+              blue: 0%
+              duration: 200ms
+            - state: false
+              duration: 400ms
+      - strobe:
+          name: "Magenta Strobe"
+          colors:
+            - state: True
+              brightness: 100%
+              red: 100%
+              green: 0%
+              blue: 100%
+              duration: 200ms
+            - state: false
+              duration: 400ms
+      - pulse:
+          name: "Fast Pulse"
+          transition_length: 0.5s
+          update_interval: 0.5s
+      - pulse:
+          name: "Slow Pulse"
+          update_interval: 2s
+
+# Composite AQI + automatic light.
+# AQI (0-500) = worst of eCO2 (400-2000 ppm mapped to 0-500) and TVOC
+# (0-500 ppb mapped to 0-500). Temperature/humidity are not pollutants; they
+# gate validity (CCS811 compensation needs them) and freshness.
+# Light bands: 0-50 green, 51-100 yellow pulse, 101-150 orange pulse,
+# 151-200 red strobe, >200 magenta strobe. White = no valid data.
+interval:
+  - interval: 1s
+    then:
+      - lambda: |
+          float eco2 = id(eco2_sensor).state;
+          float tvoc = id(tvoc_sensor).state;
+          float temperature = id(temp).state;
+          float humidity = id(hum).state;
+
+          uint32_t now = millis();
+          bool ccs_fresh = id(ccs811_last_ms) != 0 && (now - id(ccs811_last_ms) < 120000);
+          bool dht_fresh = id(dht_last_ms) != 0 && (now - id(dht_last_ms) < 180000);
+          bool valid = !isnan(eco2) && !isnan(tvoc) && !isnan(temperature) && !isnan(humidity)
+                       && ccs_fresh && dht_fresh;
+
+          static int last_aqi = -2;  // -2 = NaN published
+          int mode = 0;              // white = no valid data
+          float r = 1.0, g = 1.0, b = 1.0, brightness = 0.15;
+          const char *effect = nullptr;
+
+          if (valid) {
+            // eCO2: 400-2000 ppm -> AQI 0-500, clamped
+            float co2_aqi = (eco2 - 400.0) * 500.0 / 1600.0;
+            if (co2_aqi < 0) co2_aqi = 0;
+            if (co2_aqi > 500) co2_aqi = 500;
+            // TVOC: 0-500 ppb -> AQI 0-500, clamped
+            float tvoc_aqi = tvoc < 0 ? 0 : (tvoc > 500 ? 500 : tvoc);
+            float aqi = co2_aqi > tvoc_aqi ? co2_aqi : tvoc_aqi;
+
+            int level = (int) aqi;
+            if (level <= 50) {
+              mode = 1; r = 0.0; g = 1.0; b = 0.0; brightness = 0.35;
+            } else if (level <= 100) {
+              mode = 2; r = 1.0; g = 0.6; b = 0.0; brightness = 0.5;
+              effect = "Slow Pulse";
+            } else if (level <= 150) {
+              mode = 3; r = 1.0; g = 0.35; b = 0.0; brightness = 0.5;
+              effect = "Fast Pulse";
+            } else if (level <= 200) {
+              mode = 4; r = 1.0; g = 0.0; b = 0.0; brightness = 0.5;
+              effect = "Red Strobe";
+            } else {
+              mode = 6; r = 1.0; g = 0.0; b = 1.0; brightness = 0.5;
+              effect = "Magenta Strobe";
+            }
+
+            int aqi_int = (int) (aqi + 0.5);
+            if (aqi_int != last_aqi) {
+              last_aqi = aqi_int;
+              id(aqi_sensor).publish_state(aqi_int);
+            }
+          } else if (last_aqi != -2) {
+            last_aqi = -2;
+            id(aqi_sensor).publish_state(NAN);
+          }
+
+          // ---- Automatic calibration: fresh-air baseline verification ----
+          // The CCS811 has no true auto-calibration in ESPHome; instead, when
+          // a verification is due, holding ~400 ppm (fresh air) for 10 minutes
+          // automatically verifies the baseline and clears the reminder.
+          bool needs_verify = id(calibration_due_flag) || id(calibration_last_ms) == 0;
+          if (needs_verify && valid && eco2 <= 450) {
+            if (id(fresh_air_ms) == 0) id(fresh_air_ms) = now;
+            if (now - id(fresh_air_ms) >= 600000UL) {
+              id(calibration_last_ms) = now;
+              id(fresh_air_ms) = 0;
+              id(calibration_due_flag) = false;
+              ESP_LOGI("calibration", "CCS811 baseline verified in fresh air");
+            }
+          } else if (!valid || eco2 > 450) {
+            id(fresh_air_ms) = 0;
+          }
+
+          // ---- Calibration reminder: due 30 days after last verification ----
+          if (!id(calibration_due_flag) && (now - id(calibration_last_ms) >= 2592000000UL)) {
+            id(calibration_due_flag) = true;
+          }
+          static bool last_due = false;
+          if ((bool) id(calibration_due_flag) != last_due) {
+            last_due = (bool) id(calibration_due_flag);
+            id(calib_due).publish_state(last_due);
+          }
+
+          // ---- Reminder indication: blue flash for 60s, repeats hourly ----
+          static uint32_t notice_until = 0;
+          static uint32_t last_notice = 0;
+          if (id(calibration_due_flag) && (now - last_notice >= 3600000UL)) {
+            last_notice = now;
+            notice_until = now + 60000UL;
+            ESP_LOGW("calibration", "CCS811 calibration due - verify baseline in fresh air");
+          }
+          if (now < notice_until) {
+            mode = 7; r = 0.0; g = 0.25; b = 1.0; brightness = 0.4;
+            effect = nullptr;
+          }
+
+          static int last_mode = -1;
+          static uint8_t since_update = 0;
+          bool reassert = (++since_update >= 60);  // re-assert automatic control ~1/min
+          if (mode == last_mode && !reassert) return;
+
+          since_update = 0;
+          last_mode = mode;
+
+          auto call = id(pixel).make_call();
+          call.set_state(true);
+          call.set_red(r);
+          call.set_green(g);
+          call.set_blue(b);
+          call.set_brightness(brightness);
+          if (effect == nullptr) {
+            call.set_effect((uint32_t) 0);  // effect 0 = solid color, no animation
+          } else {
+            call.set_effect(effect);
+          }
+          call.perform();
